@@ -26,7 +26,8 @@ cryptolib does "all but I/O": it understands the vault layout (config file, dire
 | `VaultFile` | One open file: its (encrypted-once) header, file key and cleartext size. Positional `read`/`write`/`truncate` via `CiphertextReader`/`CiphertextWriter` callbacks, plus the raw chunk layer with its index/offset arithmetic. |
 | `CiphertextReader`, `CiphertextWriter` | Functional interfaces shaped like `FileChannel.read(ByteBuffer, long)` / `write(ByteBuffer, long)`; the only way cryptolib touches a file's bytes. |
 | `CvfMasterkey` | The 512-bit key of all Cryptomator Vault Format versions. `MasterkeyLoader` resolves a CVF8 config's `kid` to one; `MasterkeyFileAccess` (package `common`) reads/writes `masterkey.cryptomator`. UVF has no standalone key type: seeds live inside `vault.uvf` and are managed by `UvfUnlockedVault`. |
-| `UvfLockedVault` / `UvfUnlockedVault` | `vault.uvf` has exactly two recipients: a key encryption key, either derived from a password with Argon2id (`org.cryptomator.password.argon2`) or a member key from Cryptomator Hub (`org.cryptomator.hub.memberkey`), and an EC recovery key (`org.cryptomator.recoverykey`). Algorithms, the Argon2 parameters and the recovery key's public key are committed in the encrypted payload (`recipientDetails`) and verified against the headers on unlock. `unlock(password)`, `unlock(memberKey)`, `recover(privateKey)` or `recover(words)`, optionally after `requireSeeds(pinnedDigests)`. Recipients are value objects (`UvfKeyEncryptionKey.password/memberKey`, `UvfRecoveryKey.generate/of`) passed to `create` or to `setKeyEncryptionKey`/`setRecoveryKey`, which require `addSeed()` before serializing. |
+| `UvfLockedVault` / `UvfUnlockedVault` | `vault.uvf` has exactly two recipients: a key encryption key, either derived from a password with Argon2id (`org.cryptomator.password.argon2`) or a member key from Cryptomator Hub (`org.cryptomator.hub.memberkey`), and an EC recovery key (`org.cryptomator.recoverykey`). Algorithms, the Argon2 parameters and the recovery key's public key are committed in the encrypted payload (`recipientDetails`) and verified against the headers on unlock. `unlock(password)`, `unlock(memberKey)`, `recover(privateKey)` or `recover(words)`, optionally after `requireSeeds(pinnedDigests)`. Recipients are value objects (`UvfKeyEncryptionKey.password/memberKey`, `UvfRecoveryKey.generate/of`) passed to `create` or to `setKeyEncryptionKey`/`setRecoveryKey`, which require `addSeed()` before serializing. Vendor-specific metadata is exposed as maps of `Json` values (`UvfVendorMap`): `vendorPayloadMembers()` (encrypted) and `vendorHeaderParams()` (public, readable before unlocking as `allegedVendorHeaderParams()`). |
+| `Json` | An immutable JSON value (`Json.Null`, `Bool`, `Num`, `Str`, `Arr`, `Obj`), the value type of vendor-specific metadata. Created with `Json.of(Object)`, read with `get(name)`, `get(index)`, `tryGet(name)` and `asString()`, `asInt()`, `asMap()`, …, which throw a `Json.ValueException` if a value is not what was asked for. cryptolib does not offer JSON parsing. |
 
 `LockedVault` and `UnlockedVault` are declared `sealed` in a Java 25 variant of their class files (multi-release jar), so consumers on Java 21+ can `switch` over them exhaustively; on Java 8 they are plain interfaces and `instanceof` does the job.
 
@@ -176,7 +177,46 @@ parent.createDirectory(stored, vault.newDirectory(), writer);   // or createSyml
 | `dirFile()` / `symlinkFile()` | `<hash>.c9s/dir.c9r` / `<hash>.c9s/symlink.c9r` | `<hash>.shortened.uvf/dir.uvf` / `<hash>.shortened.uvf/symlink.uvf` |
 | `sidecarFile()` | `<hash>.c9s/name.c9s`, inside the entry | `<hash>.original.uvf`, next to the entry (`isSidecar` hides it when listing) |
 
-`unshorten(shortenedName, sidecarContents)` returns the full name only if the contents hash to the entry's name (and, for UVF, exceed the threshold); otherwise it throws `AuthenticationFailedException`, so sidecars cannot be swapped between entries. Everything about I/O stays with the caller: reading, writing and deleting sidecars, re-evaluating the name on every move, and caching verified sidecars. Conflicting copies created by sync services (`<hash>.shortened (1).uvf`) are not recognized as shortened entries. An application that applies no shortening must not access a UVF vault whose `nameShorteningThreshold()` is not `-1`.
+`unshorten(shortenedName, sidecarContents)` returns the full name only if the contents hash to the entry's name (and, for UVF, exceed the threshold); otherwise it throws `AuthenticationFailedException`, so sidecars cannot be swapped between entries. Everything about I/O stays with the caller: reading, writing and deleting sidecars, re-evaluating the name on every move, and caching verified sidecars. An application that applies no shortening must not access a UVF vault whose `nameShorteningThreshold()` is not `-1`.
+
+#### Listing a UVF directory: conflicting copies
+
+A sync service may leave conflicting copies behind (`<hash>.shortened (1).uvf`, `<hash>.original (1).uvf`), and may store a name as is that became too long by such a suffix. `isShortened` and `isSidecar` recognize regular names only, so these entries have to be repaired while listing a directory. `NameShortener.UVF_SHORTENED_NAME` and `NameShortener.UVF_SIDECAR_NAME` are the patterns that also match the copies, with the groups `hash` and `suffix`:
+
+1. Hide every entry matching `UVF_SIDECAR_NAME`.
+2. For an entry matching `UVF_SHORTENED_NAME`, read and verify the sidecar of its hash and insert the suffix, if any, before the last extension of the original name.
+3. If `shorten(name)` yields a stored name other than the one the entry was found at, write the sidecar of the resulting name, then move the entry without replacing an existing one. The previous sidecar is kept, it still belongs to `<hash>.shortened.uvf`.
+4. Report the name only if all of this succeeded. Every long name passed to the layer above then has its `<hash>.shortened.uvf` and `<hash>.original.uvf`; an entry that cannot be repaired (e.g. on read-only storage) is not reported.
+
+```java
+NameShortener shortener = vault.nameShortener();  // only if shortener.threshold() != NameShortener.DISABLED
+for (String entryName : entryNames) {             // the names found in the directory dir, collected before any of them is moved
+	if (NameShortener.UVF_SIDECAR_NAME.matcher(entryName).matches()) {
+		continue; // sidecars and their conflicting copies are hidden
+	}
+	try {
+		String name = entryName;
+		Matcher m = NameShortener.UVF_SHORTENED_NAME.matcher(entryName);
+		if (m.matches()) {
+			String shortenedName = m.group("hash") + ".shortened.uvf";
+			byte[] sidecar = Files.readAllBytes(dir.resolve(shortener.sidecarFile(shortenedName)));
+			String original = shortener.unshorten(shortenedName, sidecar); // verifies that the sidecar belongs to this hash
+			int extension = original.lastIndexOf('.') < 0 ? original.length() : original.lastIndexOf('.');
+			name = original.substring(0, extension) + m.group("suffix") + original.substring(extension); // the suffix is empty unless this is a conflicting copy
+		}
+		ShortenedVaultNode shortened = shortener.shorten(name); // null if the name is not long
+		if (shortened != null && !shortened.shortenedName().equals(entryName)) { // a conflicting copy, or a long name stored as is
+			Files.write(dir.resolve(shortened.sidecarFile()), shortened.sidecarContents()); // sidecar first
+			Files.move(dir.resolve(entryName), dir.resolve(shortened.shortenedName())); // fails if the target exists
+		}
+		names.add(name);
+	} catch (IOException | AuthenticationFailedException | IllegalArgumentException e) {
+		// rejected: sidecar missing or not matching, reserved name, or the entry could not be repaired
+	}
+}
+```
+
+The name of a repaired conflicting copy (`<ciphertext> (1).uvf`) is not a valid ciphertext name. Giving it a new cleartext name is up to the layer above; cryptolib resolves no conflicts itself, for neither format.
 
 Two complete examples are compiled and run with the tests: [`Cvf8Example`](src/test/java/org/cryptomator/cryptolib/examples/Cvf8Example.java) handles name encryption and shortening in one place (which works for UVF as well), [`UvfExample`](src/test/java/org/cryptomator/cryptolib/examples/UvfExample.java) stacks name encryption on top of a key-less shortening storage layer.
 
@@ -302,6 +342,37 @@ try (UvfUnlockedVault vault = uvfLocked.requireSeeds(pinnedDigests).unlock(passp
 ```
 
 When recovering a directory from the `dir.uvf` copy inside the directory (`directoryFromBackup`), compare the resulting `dirPath()` with the location the copy was found at.
+
+### UVF: vendor-specific metadata
+
+Applications may store their own data in `vault.uvf`, under names in reverse domain name notation (`com.example.myfield`; names starting with `uvf.` are reserved for the specification). There are two places, both exposed as live maps of `Json` values (`UvfVendorMap`):
+
+| | `vendorPayloadMembers()` | `vendorHeaderParams()` |
+|---|---|---|
+| stored in | the encrypted payload | the protected header |
+| confidential | yes, readable by everyone who can unlock the vault | no, never put secrets there |
+| readable before unlocking | no | yes, unverified: `UvfLockedVault.allegedVendorHeaderParams()` |
+
+```java
+try (UvfUnlockedVault vault = UvfUnlockedVault.create(csprng, kek, recoveryKey, 220)) {
+	Map<String, Object> grant = new LinkedHashMap<>();
+	grant.put("enabled", true);
+	grant.put("maxWotDepth", -1);
+	vault.vendorPayloadMembers().put("org.cryptomator.automaticAccessGrant", Json.of(grant));
+	vault.vendorHeaderParams().putString("org.cryptomator.hub.canonical", "https://hub.example.com/api/vaults/42/uvf/vault.uvf"); // likewise putNumber, putBoolean
+	writer.write(vault.configFileName(), vault.serializeConfig());
+}
+
+UvfLockedVault uvfLocked = (UvfLockedVault) LockedVault.parse(configBytes);
+String canonical = uvfLocked.allegedVendorHeaderParams().get("org.cryptomator.hub.canonical").asString(); // e.g. to find out where to get the member key
+try (UvfUnlockedVault vault = uvfLocked.unlock(memberKey, csprng)) {
+	int depth = vault.vendorPayloadMembers().get("org.cryptomator.automaticAccessGrant").get("maxWotDepth").asInt(); // Json.ValueException if missing or not an int
+	vault.vendorPayloadMembers().remove("org.cryptomator.automaticAccessGrant");
+	writer.write(vault.configFileName(), vault.serializeConfig());
+}
+```
+
+The maps reject other names (`IllegalArgumentException`). `putString`, `putNumber` and `putBoolean` take plain values; `put(name, null)` stores JSON `null`, use `remove` to delete an entry. A change takes effect with the next `serializeConfig()` and needs no new seed. Members and parameters that are neither vendor-specific nor known to cryptolib, e.g. those of a later specification version, are not part of the maps but carried over when the config is written.
 
 ### Recovery keys
 

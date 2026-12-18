@@ -32,7 +32,7 @@ import static org.cryptomator.cryptolib.uvf.Constants.PAYLOAD_SIZE;
 /**
  * UVF file format {@code AES-256-GCM-32k}: header = magic ‖ seed id ‖ nonce ‖ AES-GCM(file key) ‖ tag (68 bytes), chunks = nonce ‖ AES-GCM(payload ≤ 32740) ‖ tag (≤ 32768 bytes).
  *
- * @see <a href="https://github.com/encryption-alliance/unified-vault-format/blob/develop/file%20content%20encryption/AES-256-GCM.md">AES-256-GCM file content encryption</a>
+ * @see <a href="https://github.com/encryption-alliance/unified-vault-format/blob/develop/file-content-encryption/AES-256-GCM.md">AES-256-GCM file content encryption</a>
  */
 final class UvfContentCodec implements ChunkCodec {
 
@@ -40,11 +40,11 @@ final class UvfContentCodec implements ChunkCodec {
 	private static final int NONCE_POS = GENERAL_HEADER_LEN; // 8
 	private static final int CONTENT_KEY_POS = NONCE_POS + GCM_NONCE_SIZE; // 20
 
-	private final UvfSeeds seeds;
+	private final UvfPayload payload;
 	private final SecureRandom random;
 
-	UvfContentCodec(UvfSeeds seeds, SecureRandom random) {
-		this.seeds = seeds;
+	UvfContentCodec(UvfPayload payload, SecureRandom random) {
+		this.payload = payload;
 		this.random = random;
 	}
 
@@ -60,7 +60,7 @@ final class UvfContentCodec implements ChunkCodec {
 		random.nextBytes(nonce);
 		byte[] contentKey = new byte[HEADER_CONTENT_KEY_LEN];
 		random.nextBytes(contentKey);
-		try (DestroyableSecretKey headerKey = seeds.subKey(seedId, 32, headerContext, CONTENT_ENC_ALG)) {
+		try (DestroyableSecretKey headerKey = payload.subKey(seedId, 32, headerContext, CONTENT_ENC_ALG)) {
 			ByteBuffer result = ByteBuffer.allocate(HEADER_SIZE);
 			result.put(MAGIC_BYTES);
 			result.order(ByteOrder.BIG_ENDIAN).putInt(seedId);
@@ -112,7 +112,7 @@ final class UvfContentCodec implements ChunkCodec {
 
 		// HEADER_CONTENT_KEY_LEN + GCM_TAG_SIZE is required to fix a bug in Android API level pre 29, see https://issuetracker.google.com/issues/197534888 and #24
 		ByteBuffer contentKeyBuf = ByteBuffer.allocate(HEADER_CONTENT_KEY_LEN + GCM_TAG_SIZE);
-		try (DestroyableSecretKey headerKey = seeds.subKey(seedId, 32, headerContext, CONTENT_ENC_ALG)) {
+		try (DestroyableSecretKey headerKey = payload.subKey(seedId, 32, headerContext, CONTENT_ENC_ALG)) {
 			Cipher cipher = CipherSupplier.AES_GCM.decryptionCipher(headerKey, new GCMParameterSpec(GCM_TAG_SIZE * Byte.SIZE, nonce));
 			cipher.updateAAD(generalHeader);
 			int decrypted = cipher.doFinal(ByteBuffer.wrap(ciphertextAndTag), contentKeyBuf);
@@ -144,6 +144,16 @@ final class UvfContentCodec implements ChunkCodec {
 
 	@Override
 	public void encryptChunk(byte[] headerNonce, DestroyableSecretKey fileKey, ByteBuffer cleartextChunk, ByteBuffer ciphertextChunk, long chunkIndex) {
+		byte[] nonce = new byte[GCM_NONCE_SIZE];
+		random.nextBytes(nonce);
+		encryptChunk(headerNonce, fileKey, cleartextChunk, ciphertextChunk, chunkIndex, nonce);
+	}
+
+	@Override
+	public void encryptChunk(byte[] headerNonce, DestroyableSecretKey fileKey, ByteBuffer cleartextChunk, ByteBuffer ciphertextChunk, long chunkIndex, byte[] nonce) {
+		if (nonce.length != GCM_NONCE_SIZE) {
+			throw new IllegalArgumentException("Invalid nonce length: " + nonce.length + ", expected " + GCM_NONCE_SIZE + " bytes.");
+		}
 		if (cleartextChunk.remaining() > PAYLOAD_SIZE) {
 			throw new IllegalArgumentException("Invalid cleartext chunk size: " + cleartextChunk.remaining() + ", expected range [0, " + PAYLOAD_SIZE + "]");
 		}
@@ -152,8 +162,6 @@ final class UvfContentCodec implements ChunkCodec {
 		}
 		checkChunkIndex(chunkIndex);
 		try (DestroyableSecretKey fk = fileKey.copy()) {
-			byte[] nonce = new byte[GCM_NONCE_SIZE];
-			random.nextBytes(nonce);
 			Cipher cipher = CipherSupplier.AES_GCM.encryptionCipher(fk, new GCMParameterSpec(GCM_TAG_SIZE * Byte.SIZE, nonce));
 			cipher.updateAAD(chunkIndexBigEndian(chunkIndex));
 			cipher.updateAAD(headerNonce);
